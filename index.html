@@ -154,10 +154,10 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:30px;heigh
 input[type=range]::-moz-range-track{height:6px;border-radius:3px;background:var(--track)}
 input[type=range]::-moz-range-thumb{width:30px;height:30px;border-radius:50%;background:var(--ink);border:0}
 .toggles{display:flex;gap:8px}
-.tog{min-width:92px;height:52px;border-radius:14px;border:1px solid var(--line);background:var(--bar);color:var(--dim);
+.tog{min-width:84px;height:52px;border-radius:14px;border:1px solid var(--line);background:var(--bar);color:var(--dim);
   font-size:12px;cursor:pointer;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px}
 .tog em{font-style:normal;font-size:15px;font-weight:600;color:var(--ink)}
-.tog[aria-pressed="true"]{border-color:var(--accent);background:var(--accent-soft)}
+.tog[aria-pressed="true"],.tog.hot{border-color:var(--accent);background:var(--accent-soft)}
 
 /* ---- overlays ---- */
 .overlay{position:fixed;inset:0;background:var(--scrim);display:none;align-items:center;justify-content:center;
@@ -253,6 +253,8 @@ input[type=range]::-moz-range-thumb{width:30px;height:30px;border-radius:50%;bac
   <label class="slider"><div class="row"><span>Volume</span><span id="volv"></span></div><input type="range" id="vol" min="0" max="100" step="1"></label>
   <label class="slider"><div class="row"><span>Exhaust</span><span id="openv"></span></div><input type="range" id="open" min="0" max="100" step="1"></label>
   <div class="toggles">
+    <button class="tog" id="tMode" aria-label="Drive mode"><span>Mode</span><em id="tModeV">Sport</em></button>
+    <button class="tog" id="tCab" aria-label="Listening position"><span>Sound</span><em id="tCabV">Cabin</em></button>
     <button class="tog" id="tSrc" aria-label="Speed source"><span>Speed</span><em id="tSrcV">GPS</em></button>
     <button class="tog" id="tPops" aria-pressed="true"><span>Pops</span><em id="tPopsV">On</em></button>
     <button class="tog" id="tMan" aria-pressed="false"><span>Gearbox</span><em id="tManV">Auto</em></button>
@@ -359,6 +361,7 @@ class Voice {
     this.brushHP = new Biquad().set('hp', 2400, 0.7, 0, sr); this.brushLP = new Biquad().set('lp', 7000, 0.7, 0, sr);
     this.rumLP = new Biquad().set('lp', 240, 0.8, 0, sr); this.stHP = new Biquad().set('hp', 70, 0.7, 0, sr);
     this.meshLP = new Biquad().set('lp', 1800, 0.7, 0, sr);
+    this.subLP = new Biquad().set('lp', 90, 0.75, 0, sr); this.subDC = 0;
     this.kMot = 1 - Math.exp(-1 / (0.05 * sr)); this.kSpin = 1 - Math.exp(-1 / (ST.spin * sr));
     this.clkMul = Math.exp(-1 / (0.0018 * sr)); this.clunkMul = Math.exp(-1 / (0.012 * sr)); this.meshMul = Math.exp(-1 / (0.00025 * sr));
     // Average of the compression-dip shape, so the cranking speed averages out to the commanded rpm.
@@ -422,7 +425,10 @@ class Voice {
     const P = this.P, sr = this.sr, t = this.S.t, ld = this.load, rpm = this.rpm, rpmN = rpm / P.redline, bank = this.evBank[k];
     const idleness = clamp(1 - (rpm - P.idle) / 1500, 0, 1) * (1 - 0.8 * ld);
     // Cylinder pressure at blowdown grows with charge (load) and a little with rpm.
-    let amp = (0.14 + 0.86 * Math.pow(ld, 0.8)) * (0.78 + 0.22 * clamp(rpmN, 0, 1));
+    // Coasting at high rpm on a shut throttle, the cylinders barely fill: a soft, hollow burble.
+    const coast = clamp((rpm - P.idle - 500) / 1500, 0, 1) * clamp(1 - ld * 4, 0, 1);
+    const fl = P.floor || 0.14;   // how loud a light-load firing is next to a full one
+    let amp = (fl * (1 - 0.45 * coast) + (1 - fl) * Math.pow(ld, P.loadExp || 0.8)) * (0.78 + 0.22 * clamp(rpmN, 0, 1));
     // Cycle-to-cycle variation: ~2% always, much more at idle with a lumpy cam (overlap), and more again
     // in the first seconds after a cold start.
     const rough = t.rough || 0;
@@ -461,7 +467,7 @@ class Voice {
       if (ign > 0.5 && t.pops > 0) {
         // Overrun: closed throttle, lean late burn, crackle in the exhaust. Aim for a pop rate (per second).
         if (t.overrun > 0.01 && P.popRate > 0) {
-          const rate = Math.pow(t.overrun, 1.5) * this.ovGate * P.popRate * (0.6 + 0.6 * rpmN) * clamp((rpm - 1700) / 1200, 0, 1);
+          const rate = Math.pow(t.overrun, 1.5) * this.ovGate * P.popRate * (t.popMul === undefined ? 1 : t.popMul) * (0.6 + 0.6 * rpmN) * clamp((rpm - 1700) / 1200, 0, 1);
           if (this.rand() < rate / evps) { let a = 0.3 + 0.6 * this.rand(); if (this.rand() < 0.12) a *= 1.7; this.queuePop(bank, a, popDelay); }
         }
         // Anti-lag: fuel lit in the exhaust manifold to keep the turbo spinning. Spaced, hard bangs.
@@ -472,7 +478,7 @@ class Voice {
     this.pT[k] = frac - this.primDelay[k];
     this.pDeg[k] = 0;
     this.pAmp[k] = amp;
-    const d = Math.max(dps, 1e-6), sharp = P.sharp * (0.75 + 0.5 * ld);
+    const d = Math.max(dps, 1e-6), sharp = P.sharp * (0.65 + 0.7 * ld);   // harder pressure edge under load: the bark
     this.pAtk[k] = clamp(P.atkDeg / sharp / d, 0.00015 * sr, P.atkMaxMs * 0.001 * sr);
     this.pMul[k] = Math.exp(-1 / clamp(P.decDeg / d, 0.0012 * sr, 0.008 * sr));
     this.pBlow[k] = 1;
@@ -487,12 +493,14 @@ class Voice {
     const P = this.P, S = this.S, sr = this.sr, nEv = this.nEv, nb = this.nb, B = this.B;
     const openT = Math.min(1, t.open + (t.openAdd || 0));   // exhaust valves open for the start-up flare
     this.open = this.open < 0 ? openT : this.open + (openT - this.open) * 0.15;
-    const open = this.open;
-    if (Math.abs(open - this.openSet) > 0.003) {
+    // Under load the exhaust opens up (more flow, brighter and harsher); coasting it closes down and goes dull.
+    const open = clamp(this.open + 0.24 * (this.load - 0.35), 0, 1);
+    if (Math.abs(open - this.openSet) > 0.008) {
       this.openSet = open;
       const fc = P.mufBase * Math.pow(2, open * 3.3);
       for (let b = 0; b < nb; b++) { B[b].lp.set('lp', fc, 0.71, 0, sr); B[b].lp2.set('lp', fc * 2.6, 0.5, 0, sr); }
     }
+    const cab = S.cabB, exhMix = 1 - 0.25 * cab, bayMix = 1 + 0.45 * cab, subG = (P.sub || 1) * 0.9;
     const raspBase = P.rasp * (0.4 + 1.1 * open), raspPost = P.raspPost * open, barkG = P.bark * (0.55 + 0.9 * open);
     const popG = P.pop * (0.55 + 0.6 * open), crackMul = S.crackMul, thumpMul = S.thumpMul;
     const acG = P.ac, hG = P.headerMix, tG = P.pipeMix, pan = P.pan, redl = P.redline, cyc = P.cycle;
@@ -616,14 +624,20 @@ class Voice {
       const sx = Math.sin(Math.PI * ph / inPer), ie = sx * sx * sx * sx;
       const thr = this.thr;
       this.limGate += ((this.limCut ? 0.25 : 1) - this.limGate) * S.kLim;   // the limiter stutter is heard in the intake too
-      const inG = P.intake.gain * (0.06 + thr * thr * (0.4 + 0.8 * rpmN) * 1.5) * this.limGate;
+      // Induction roar grows hard with throttle and rpm: the sound of the engine working.
+      const inG = P.intake.gain * (0.05 + Math.pow(thr, 1.5) * (0.5 + 1.1 * rpmN) * 2.0) * this.limGate;
       let ins = this.white() * 0.8 * ie + (ie - 0.375) * 0.8;
       ins = this.inLP.run(this.inBP.run(ins + 0.5 * this.inComb.run(ins))) * inG;
 
       // ---- block: body modes excited by combustion, plus valvetrain tick ----
-      const bin = (s0 + s1) * (0.4 + 0.6 * load);
+      // Lugging: lots of load at low rpm shakes the block and fills in the low end.
+      const lug = load * clamp(1 - (rpm - P.idle) / 1800, 0, 1);
+      const bin = (s0 + s1) * (0.4 + 0.6 * load) * (1 + 1.5 * lug);
       let bo = 0; for (let m = 0; m < nBlk; m++) bo += blk[m].run(bin) * blkG[m];
       bo *= P.block.gain;
+      // Sub-bass: the firing pulses below ~90 Hz, for the car's subwoofer. Felt more than heard.
+      const sp = s0 + s1; this.subDC += (sp - this.subDC) * 0.0005;
+      const sub = this.subLP.run(sp - this.subDC) * subG * (0.45 + 0.55 * load + 0.6 * lug);
       this.tick *= S.tickMul;
       const tk = P.tick > 0 ? this.tickHP.run(this.white()) * this.tick * P.tick * (0.35 + 0.65 * rpmN) : 0;
 
@@ -703,10 +717,11 @@ class Voice {
         wh = (Math.sin(TAU * this.fanPh) + W.harm * Math.sin(2 * TAU * this.fanPh)) * W.gain * (0.25 + 0.75 * clamp(rpmN, 0, 1)) * (W.load ? 0.3 + 0.7 * load : 1);
       }
 
-      const c = ins + bo + tk + st + tb + kn + wh;
+      // From the cabin, the exhaust is further away and the engine bay (intake, turbo, block) is closer.
+      const c = (ins + bo + tk + st + tb + kn + wh) * bayMix + sub;
       if (g !== tg) g = tg > g ? Math.min(tg, g + fadeStep) : Math.max(tg, g - fadeStep);
       const fg = g * g * (3 - 2 * g) * gain;
-      mL[i] += (l + c) * fg; mR[i] += (r + c) * fg;
+      mL[i] += (l * exhMix + c) * fg; mR[i] += (r * exhMix + c) * fg;
     }
     slot.g = g;
   }
@@ -719,8 +734,20 @@ class EngineSynth extends AudioWorkletProcessor {
     this.seed = 0x2545F491;
     // Targets from the main thread (about 60 Hz); each voice smooths them per sample.
     this.t = { rpm: 0, thr: 0, load: 0, ign: 0, starter: 0, vol: 0.8, open: 0.55, on: 0, cut: 0, cutPop: 0, overrun: 0,
-      pops: 1, limit: 0, boost: 0, bovN: 0, bovAmp: 0, als: 0, stEng: 0, stN: 0, fireP: 1, rough: 0, openAdd: 0, cold: 0 };
+      pops: 1, limit: 0, boost: 0, bovN: 0, bovAmp: 0, als: 0, stEng: 0, stN: 0, fireP: 1, rough: 0, openAdd: 0, cold: 0,
+      cabin: 1, popMul: 1 };
     this.vol = 0; this.on = 0;
+    // Cabin: what the engine sounds like from the driver's seat. Body panels and glass soak up the highs,
+    // the cabin booms in the low end, and the sound arrives with a few close reflections.
+    this.cab = 1; this.cabB = 1;
+    this.cabLP = [new Biquad().set('lp', 2300, 0.55, 0, sr), new Biquad().set('lp', 2300, 0.55, 0, sr)];
+    this.cabBoom = [new Biquad().set('pk', 72, 1.1, 6, sr), new Biquad().set('pk', 72, 1.1, 6, sr)];
+    this.cabMid = [new Biquad().set('pk', 165, 1.0, 2.5, sr), new Biquad().set('pk', 165, 1.0, 2.5, sr)];
+    this.refLP = new Biquad().set('lp', 3000, 0.7, 0, sr);
+    this.ref = new Float32Array(2048); this.refW = 0;
+    this.tapsL = [[0.0029, 0.32], [0.0073, 0.17], [0.0111, 0.12]].map(([s, g]) => [Math.round(s * sr), g]);
+    this.tapsR = [[0.0047, 0.26], [0.0089, 0.15], [0.0127, 0.1]].map(([s, g]) => [Math.round(s * sr), g]);
+    this.makeup = 2.0;
     this.kRpm = 1 - Math.exp(-1 / (0.03 * sr));
     this.kThr = 1 - Math.exp(-1 / (0.02 * sr));
     this.kSlow = 1 - Math.exp(-1 / (0.06 * sr));
@@ -758,19 +785,31 @@ class EngineSynth extends AudioWorkletProcessor {
     if (this.mL.length !== N) { this.mL = new Float32Array(N); this.mR = new Float32Array(N); }
     const mL = this.mL, mR = this.mR, t = this.t;
     mL.fill(0); mR.fill(0);
+    this.cabB = this.cab;
     for (const s of this.voices) s.voice.render(mL, mR, N, t, s, this.fadeStep);
     if (this.voices.length > 1) this.voices = this.voices.filter((s) => s.target > 0 || s.g > 0);
 
-    // ---- master: leveler -> soft clip -> 25 Hz high-pass -> limiter -> volume ----
+    // ---- master: cabin -> make-up gain -> gentle safety leveler -> soft clip -> 25 Hz high-pass -> limiter -> volume ----
+    // The engines are mixed with headroom, so full throttle is genuinely louder than cruising instead of
+    // being squashed to the same level; the leveler only steps in on the very loudest moments.
+    const cabT = t.cabin ? 1 : 0, ref = this.ref, mask = ref.length - 1, tL = this.tapsL, tR = this.tapsR;
+    const [lpL, lpR] = this.cabLP, [bmL, bmR] = this.cabBoom, [mdL, mdR] = this.cabMid;
     for (let i = 0; i < N; i++) {
       this.vol += (t.vol - this.vol) * this.kVol;
       this.on += (t.on - this.on) * this.kVol;
+      this.cab += (cabT - this.cab) * this.kVol;
       let l = mL[i], r = mR[i];
-      // Slow leveler: rides sustained loud passages (WOT) down so the clipper stays gentle,
-      // while single pulses and pops still punch through before it reacts.
+      // Cabin version of the sound, crossfaded in.
+      ref[this.refW] = this.refLP.run((l + r) * 0.5);
+      let eL = 0, eR = 0;
+      for (let k = 0; k < 3; k++) { eL += ref[(this.refW - tL[k][0]) & mask] * tL[k][1]; eR += ref[(this.refW - tR[k][0]) & mask] * tR[k][1]; }
+      this.refW = (this.refW + 1) & mask;
+      const cL = mdL.run(bmL.run(lpL.run(l))) + eL, cR = mdR.run(bmR.run(lpR.run(r))) + eR;
+      const c = this.cab;
+      l = (l + (cL - l) * c) * this.makeup; r = (r + (cR - r) * c) * this.makeup;
       const lv = Math.max(l < 0 ? -l : l, r < 0 ? -r : r);
       this.lvl += (lv - this.lvl) * (lv > this.lvl ? this.kLvA : this.kLvR);
-      if (this.lvl > 0.28) { const lg = Math.pow(0.28 / this.lvl, 0.45); l *= lg; r *= lg; }
+      if (this.lvl > 1.0) { const lg = Math.pow(1.0 / this.lvl, 0.5); l *= lg; r *= lg; }
       l = softClip(l); r = softClip(r);
       l = this.hpL.run(l); r = this.hpR.run(r);
       const pk = Math.max(l < 0 ? -l : l, r < 0 ? -r : r);
@@ -814,7 +853,7 @@ const PROFILES = {
       teeth: 168, ratio: 58, comm: 18, free: 1.7, spin: 0.35, body: [[560, 4, 1], [1250, 5, 0.75], [2600, 6, 0.4]], gain: 0.58 },
     drive: { gears: [4.03, 2.36, 1.53, 1.15, 0.85, 0.67], final: 3.23, tire: 0.70, mass: 1750, cda: 0.72, crr: 0.012,
       grip: 9500, torque: 610, peak: 4200, stall: 2300, upLight: 2000, upFull: 6000, downLight: 1300, downFull: 2700 },
-    gain: 1.4,
+    gain: 0.31,
   },
   v8flat: {
     id: 'v8flat', name: 'Flat-plane V8', spec: '8 cyl · 180° crank', desc: 'Even pulses, high revs, a hard metallic scream.',
@@ -838,7 +877,7 @@ const PROFILES = {
       teeth: 135, ratio: 52, comm: 20, free: 1.6, spin: 0.3, body: [[700, 4, 1], [1600, 5, 0.7], [3300, 6, 0.45]], gain: 0.55 },
     drive: { gears: [3.08, 2.19, 1.63, 1.29, 1.03, 0.84, 0.69], final: 4.44, tire: 0.68, mass: 1500, cda: 0.65, crr: 0.012,
       grip: 9000, torque: 540, peak: 6000, stall: 2600, upLight: 2300, upFull: 8100, downLight: 1500, downFull: 3600 },
-    gain: 1.75,
+    gain: 0.304,
   },
   v10: {
     id: 'v10', name: 'V10', spec: '10 cyl · fires every 72°', desc: 'Dense, high-revving supercar wail.',
@@ -853,7 +892,7 @@ const PROFILES = {
     pipe: [1.6, 1.7], pipeFb: -0.5, pipeDamp: 0.3, pipeMix: 0.5,
     ac: 1.0, bark: 1.0, rasp: 2.2, raspPost: 1.2, raspFreq: 3000,
     mufBase: 1100, chamber: 200, chamberDb: 3, pan: 0.6, pop: 0.9, popRate: 14,
-    intake: { gain: 0.7, runner: 0.25, res: 900, q: 1.8 },
+    intake: { gain: 0.4, runner: 0.25, res: 900, q: 1.8 },
     block: { gain: 0.4, modes: [[150, 2.5, 1], [420, 3, 0.6], [1100, 3, 0.4]] },
     tick: 0.05,
     // V10: quick crank and the biggest flare, exhaust valves wide open.
@@ -862,7 +901,7 @@ const PROFILES = {
       teeth: 135, ratio: 55, comm: 20, free: 1.6, spin: 0.3, body: [[760, 4, 1], [1750, 5, 0.7], [3500, 6, 0.45]], gain: 0.6 },
     drive: { gears: [3.13, 2.39, 1.85, 1.48, 1.2, 0.98, 0.82], final: 4.1, tire: 0.68, mass: 1550, cda: 0.62, crr: 0.012,
       grip: 9500, torque: 560, peak: 6500, stall: 2800, upLight: 2500, upFull: 8600, downLight: 1600, downFull: 3800 },
-    gain: 1.65,
+    gain: 0.208, floor: 0.3,
   },
   v12: {
     id: 'v12', name: 'V12', spec: '12 cyl · fires every 60°', desc: 'Smooth and layered, operatic near the redline.',
@@ -877,7 +916,7 @@ const PROFILES = {
     pipe: [2.0, 2.15], pipeFb: -0.55, pipeDamp: 0.35, pipeMix: 0.55,
     ac: 1.0, bark: 0.75, rasp: 1.5, raspPost: 0.9, raspFreq: 2400,
     mufBase: 850, chamber: 140, chamberDb: 3, pan: 0.6, pop: 0.8, popRate: 10,
-    intake: { gain: 0.6, runner: 0.32, res: 650, q: 1.5 },
+    intake: { gain: 0.45, runner: 0.32, res: 650, q: 1.5 },
     block: { gain: 0.35, modes: [[120, 2, 1], [300, 3, 0.6], [760, 3, 0.4]] },
     tick: 0.04,
     // V12: twelve overlapping compressions make the smoothest crank; a clean, rising flare.
@@ -886,7 +925,7 @@ const PROFILES = {
       teeth: 150, ratio: 56, comm: 22, free: 1.6, spin: 0.35, body: [[640, 4, 1], [1500, 5, 0.7], [3100, 6, 0.4]], gain: 0.47 },
     drive: { gears: [4.71, 3.14, 2.1, 1.67, 1.29, 1.0, 0.84, 0.67], final: 3.07, tire: 0.70, mass: 1800, cda: 0.68, crr: 0.012,
       grip: 10000, torque: 720, peak: 6000, stall: 2400, upLight: 2000, upFull: 8300, downLight: 1300, downFull: 3400 },
-    gain: 1.65,
+    gain: 0.322,
   },
   flat6: {
     id: 'flat6', name: 'Flat-six', spec: '6 cyl boxer · air-cooled', desc: 'Classic rasp, unequal headers, fan whine.',
@@ -911,7 +950,7 @@ const PROFILES = {
       teeth: 130, ratio: 14.4, comm: 26, free: 1.8, spin: 0.6, body: [[480, 3.5, 1], [1100, 4.5, 0.8], [2300, 5, 0.5]], gain: 0.55 },
     drive: { gears: [3.82, 2.2, 1.52, 1.22, 1.02, 0.84], final: 3.44, tire: 0.66, mass: 1300, cda: 0.6, crr: 0.012,
       grip: 8000, torque: 340, peak: 4800, stall: 2200, upLight: 2400, upFull: 7000, downLight: 1400, downFull: 3200 },
-    gain: 1.7,
+    gain: 0.403,
   },
   i4turbo: {
     id: 'i4turbo', name: 'Inline-4 turbo', spec: '4 cyl · turbo · anti-lag', desc: 'Rally hatch: whistle, blow-off, anti-lag bangs.',
@@ -936,7 +975,7 @@ const PROFILES = {
       teeth: 132, ratio: 50, comm: 16, free: 1.7, spin: 0.3, body: [[820, 4, 1], [1900, 5, 0.7], [3800, 6, 0.4]], gain: 0.86 },
     drive: { gears: [3.54, 2.05, 1.38, 1.03, 0.85, 0.72], final: 4.06, tire: 0.66, mass: 1350, cda: 0.62, crr: 0.012,
       grip: 8000, torque: 380, peak: 3500, stall: 2300, upLight: 2000, upFull: 6600, downLight: 1300, downFull: 3000 },
-    gain: 1.15,
+    gain: 0.317,
   },
   diesel: {
     id: 'diesel', name: 'Turbo diesel', spec: '6 cyl inline · diesel', desc: 'Truck clatter, deep pulse, turbo whistle.',
@@ -963,7 +1002,7 @@ const PROFILES = {
       teeth: 138, ratio: 40, comm: 24, free: 1.9, spin: 0.55, body: [[380, 3.5, 1], [900, 4.5, 0.8], [2000, 5, 0.5]], gain: 1.19 },
     drive: { gears: [4.42, 2.87, 1.89, 1.29, 1.0, 0.71], final: 3.55, tire: 0.80, mass: 3200, cda: 1.4, crr: 0.013,
       grip: 15000, torque: 1100, peak: 1800, stall: 1600, upLight: 1300, upFull: 3200, downLight: 950, downFull: 1900 },
-    gain: 1.05,
+    gain: 0.448, floor: 0.1, loadExp: 1.35,
   },
   rotary: {
     id: 'rotary', name: 'Rotary', spec: '2 rotors · Wankel', desc: 'Brap-brap idle, buzzy and very high-revving.',
@@ -988,7 +1027,7 @@ const PROFILES = {
       teeth: 130, ratio: 46, comm: 18, free: 1.5, spin: 0.3, body: [[900, 4, 1], [2100, 5, 0.7], [4200, 6, 0.4]], gain: 1.0 },
     drive: { gears: [3.48, 2.02, 1.39, 1.0, 0.72], final: 4.1, tire: 0.64, mass: 1300, cda: 0.6, crr: 0.012,
       grip: 8000, torque: 300, peak: 5500, stall: 2600, upLight: 2600, upFull: 8300, downLight: 1600, downFull: 3800 },
-    gain: 1.0,
+    gain: 0.188,
   },
 };
 const PROFILE_ORDER = ['v8cross', 'v8flat', 'v10', 'v12', 'flat6', 'i4turbo', 'diesel', 'rotary'];
@@ -1107,6 +1146,16 @@ class GpsSim {
   }
 }
 
+// Drive modes. Comfort shifts early and smoothly with a quieter exhaust; Sport is the default; Track holds
+// gears to near the redline, downshifts early and hard, and crackles more on lift-off.
+// up/upFull/downL/downF scale each engine's own shift points (upFull 0: shift at the redline).
+const DRIVE_MODES = {
+  comfort: { name: 'Comfort', up: 0.95, upFull: 0.85, downL: 0.92, downF: 0.88, thrScale: 1.25, pop: 0.35, ov: 1.6, open: -0.2 },
+  sport: { name: 'Sport', up: 1, upFull: 1, downL: 1, downF: 1, thrScale: 1.5, pop: 1, ov: 1, open: 0 },
+  track: { name: 'Track', up: 1.6, upFull: 0, downL: 1.3, downF: 1.25, thrScale: 1.8, pop: 1.5, ov: 0.7, open: 0.25 },
+};
+const MODE_ORDER = ['comfort', 'sport', 'track'];
+
 // Engine state machine + torque-converter automatic + point-mass car (or measured GPS speed).
 // Inputs: thrIn, brakeIn (0..1), manual, popsOn, paddle(), setExternal(). Outputs: rpm, v (m/s), gear,
 // and the synth controls (rpmOut, thrOut, load, ign, starter, stEng, stN, fireP, rough, cold, openAdd, cut,
@@ -1126,17 +1175,31 @@ class Car {
     this.stEng = 0; this.stN = 0; this.fireP = 1; this.rough = 0; this.openAdd = 0; this.cold = 0;
     this.crankDur = -1; this.runT = 99; this.coldAmt = 0; this.flareAmt = 0; this.offClock = -1e9; this.warmStart = false;
     this.aSm = 0; this.lifted = false; this.lastUp = true;   // GPS pedal inference, and the last shift direction
+    this.lastA = 0; this.upN = 0; this.dnN = 0; this.gpsHz = 1;
+    this.mode = 'sport'; this.M = DRIVE_MODES.sport;
     this.setProfile(p);
   }
   // Swap engines without stopping: keep speed and state, pick a sensible gear for the new gearbox.
   setProfile(p) {
-    this.p = p; this.d = p.drive;
+    this.p = p; this.d = p.drive; this.shiftPts();
     this.shift = null; this.limiting = false; this.limit = 0; this.als = 0;
     if (!p.turbo) this.boost = 0;
     this.gear = Math.max(1, Math.min(this.gear, this.d.gears.length));
     if (this.state === 'run' && this.v > 1.5) this.gear = this.selectGear(this.thr, false);
     this.lastShift = this.clock;
   }
+  setMode(m) {
+    this.mode = DRIVE_MODES[m] ? m : 'sport'; this.M = DRIVE_MODES[this.mode];
+    this.thrScale = this.M.thrScale; this.shiftPts();
+  }
+  // This engine's shift points in the current drive mode.
+  shiftPts() {
+    const d = this.p.drive, M = this.M, red = this.p.redline;
+    const upFull = M.upFull ? d.upFull * M.upFull : Math.max(d.upFull, red - 50);
+    this.sp = { upLight: Math.min(red * 0.7, d.upLight * M.up), upFull, downLight: d.downLight * M.downL, downFull: Math.min(d.downFull * M.downF, upFull * 0.62) };
+  }
+  // Exhaust valve position the synth gets: the driver's setting, nudged by the drive mode.
+  openTarget(base) { return Math.max(0, Math.min(1, base + this.M.open)); }
   start() {
     if (this.state !== 'off' && this.state !== 'stopping') return;
     this.state = this.rpm > this.p.idle * 0.6 ? 'run' : 'crank'; this.t = 0; this.crankDur = -1;
@@ -1168,13 +1231,23 @@ class Car {
     this.ext = true;
     if (stale && !this.neutral) { this.neutral = true; this.liftPeak = 0; this.overrun = 0; this.shift = null; }
     this.extV = v;
-    this.aSm += (a - this.aSm) * (1 - Math.exp(-dt / 0.8));
+    // Each new reading changes the filter's acceleration. Two readings in a row that agree on a clear
+    // speed-up (or slow-down), or one very clear one, is a real pedal change, not GPS noise: follow it
+    // fast. Otherwise the smoothing scales with the update rate (faster GPS, less smoothing needed).
+    if (a !== this.lastA) {
+      this.lastA = a;
+      this.upN = a > 0.45 ? this.upN + 1 : 0; this.dnN = a < -0.55 ? this.dnN + 1 : 0;
+    }
+    const hz = this.gpsHz > 0 ? this.gpsHz : 1, need = Math.max(2, Math.round(0.6 * hz));   // ~0.6 s of agreement at faster rates
+    const fastUp = this.upN >= need || a > 1.6, fastDn = this.dnN >= need || a < -1.8;
+    const tauA = fastUp || fastDn ? 0.2 : 0.8 * Math.max(0.6, Math.min(1, 1 / hz));
+    this.aSm += (a - this.aSm) * (1 - Math.exp(-dt / tauA));
     this.acc = this.aSm;
     if (this.lifted) { if (this.aSm > -0.25) this.lifted = false; } else if (this.aSm < -0.65) this.lifted = true;
     // Soft dead band: under 0.3 m/s2 counts as holding speed, fading to the full value by 0.7 m/s2.
     const aD = this.aSm * Math.min(1, Math.max(0, (Math.abs(this.aSm) - 0.3) / 0.4));
     const target = stale || this.lifted ? 0 : this.throttleFor(aD, v);
-    const tau = target > this.thrIn ? 0.25 : (this.lifted || stale ? 0.12 : 0.5);
+    const tau = target > this.thrIn ? (fastUp ? 0.12 : 0.25) : (this.lifted || stale ? 0.12 : 0.5);
     this.thrIn += (target - this.thrIn) * (1 - Math.exp(-dt / tau));
     if (!stale && this.neutral) {
       this.neutral = false; this.v = v; this.engageT = this.clock;
@@ -1200,7 +1273,7 @@ class Car {
   // Gear for a fresh start at this speed (signal back, engine swapped): keep the current one if it
   // still fits, otherwise the highest gear that keeps the revs comfortably above the downshift point.
   selectGear(thr, keep) {
-    const d = this.d, down = d.downLight + (d.downFull - d.downLight) * thr, up = d.upLight + (d.upFull - d.upLight) * Math.pow(thr, 1.4);
+    const d = this.d, sp = this.sp, down = sp.downLight + (sp.downFull - sp.downLight) * thr, up = sp.upLight + (sp.upFull - sp.upLight) * Math.pow(thr, 1.4);
     if (keep && this.gear <= d.gears.length) { const cur = this.gearRpm(this.gear, this.v); if (cur > down + 100 && cur < up) return this.gear; }
     let g = d.gears.length;
     while (g > 1 && this.gearRpm(g, this.v) < down + 300) g--;
@@ -1220,13 +1293,13 @@ class Car {
     this.lastShift = this.clock; this.lastUp = up;
   }
   autoShift() {
-    const d = this.d, p = this.p, n = d.gears.length, since = this.clock - this.lastShift;
+    const d = this.d, sp = this.sp, p = this.p, n = d.gears.length, since = this.clock - this.lastShift;
     const rCur = this.gearRpm(this.gear, this.v);
-    const up = d.upLight + (d.upFull - d.upLight) * Math.pow(this.thr, 1.4);
-    let down = d.downLight + (d.downFull - d.downLight) * this.thr;
+    const up = sp.upLight + (sp.upFull - sp.upLight) * Math.pow(this.thr, 1.4);
+    let down = sp.downLight + (sp.downFull - sp.downLight) * this.thr;
     if (this.thrIn > 0.8 && this.thrLow < 0.5 && this.gear > 1 && since > 0.4) {   // kickdown: a sharp pedal stab
       let g = this.gear;
-      while (g > 1 && this.gear - g < 2 && this.gearRpm(g - 1, this.v) < d.upFull - 500) g--;
+      while (g > 1 && this.gear - g < 2 && this.gearRpm(g - 1, this.v) < sp.upFull - 500) g--;
       this.thrLow = 1;
       if (g < this.gear) { this.beginShift(g); return; }
     }
@@ -1237,14 +1310,14 @@ class Car {
     let lowMax = up - 300;
     if (braking) {
       const bf = Math.min(1, (decel - 0.7) / 3);
-      down = Math.max(down, d.downLight + (d.downFull + 0.3 * (p.redline - d.downFull) - d.downLight) * Math.pow(bf, 0.7));
+      down = Math.max(down, sp.downLight + (sp.downFull + 0.3 * (p.redline - sp.downFull) - sp.downLight) * Math.pow(bf, 0.7));
       lowMax = Math.min(p.redline * 0.8, down * 1.5);   // gentle slowing keeps the blips moderate
     }
     // No hunting: reversing the last shift within a few seconds needs a clear margin, so a steady cruise
     // that sits near a shift point stays in one gear.
     const rev = since < 4 ? 250 : 0;
     // Like a sport mode: hold the gear on a closed throttle (engine braking, crackle) unless it would over-rev.
-    if (rCur > up + (this.lastUp ? 0 : rev) && this.gear < n && since > 0.6 && (this.thrIn > 0.08 || rCur > d.upFull)) this.beginShift(this.gear + 1);
+    if (rCur > up + (this.lastUp ? 0 : rev) && this.gear < n && since > 0.6 && (this.thrIn > 0.08 || rCur > sp.upFull)) this.beginShift(this.gear + 1);
     else if (rCur < down - (this.lastUp && !braking ? rev : 0) && this.gear > 1 && since > (braking ? 0.45 : 0.8) && this.gearRpm(this.gear - 1, this.v) < lowMax) this.beginShift(this.gear - 1);
   }
   step(dt, rnd = Math.random) {
@@ -1340,7 +1413,7 @@ class Car {
           if (x >= 1) {
             this.gear = s.to; this.shift = null;
             // Crackle as the blipped revs settle on a closed throttle.
-            if (!s.up && s.blip > 0.3 && this.thrIn < 0.1 && this.popsOn && this.rpm > 2000) { this.overrun = Math.max(this.overrun, 0.8); this.ovRate = 0.8; }
+            if (!s.up && s.blip > 0.3 && this.thrIn < 0.1 && this.popsOn && this.rpm > 2000) { this.overrun = Math.max(this.overrun, 0.8); this.ovRate = 0.8 * this.M.ov; }
           }
         } else if (this.neutral) {
           target = idleT; tau = 0.8; load = 0.14;
@@ -1385,7 +1458,7 @@ class Car {
     const alsCar = !!(T && T.alsRate);
     if (run && this.popsOn && !this.neutral) {
       if (this.thrIn < 0.08 && this.liftPeak > 0.35 && this.rpm > 2500) {
-        this.overrun = 1; this.ovRate = alsCar ? 1 / (3 + 1.5 * rnd()) : 1 / (1.5 + 1.5 * rnd()); this.liftPeak = 0;
+        this.overrun = 1; this.ovRate = (alsCar ? 1 / (3 + 1.5 * rnd()) : 1 / (1.5 + 1.5 * rnd())) * this.M.ov; this.liftPeak = 0;
       }
       this.overrun = Math.max(0, this.overrun - dt * (this.thrIn > 0.12 ? 4 : this.ovRate));
     } else this.overrun = 0;
@@ -1440,7 +1513,10 @@ class Car {
   let P = PROFILES[pid];
   const sim = new Car(P);
   let vol = store.get('vol', 0.8), open = store.get('open', 0.55), pops = store.get('pops', true),
-    manual = store.get('manual', false), mph = store.get('mph', false), src = store.get('src', 'gps');
+    manual = store.get('manual', false), mph = store.get('mph', false), src = store.get('src', 'gps'),
+    mode = store.get('mode', 'sport'), cabin = store.get('cabin', true);
+  if (!DRIVE_MODES[mode]) mode = 'sport';
+  sim.setMode(mode);
   // Real GPS is the default; the simulated GPS is a desk test, chosen from the Location check and never remembered.
   if (src !== 'pads') src = 'gps';
   let ctx = null, engine = null, timer = 0, lastT = 0, offFor = 0, starting = false;
@@ -1563,6 +1639,10 @@ class Car {
   function showToggles() {
     $('tPops').setAttribute('aria-pressed', String(pops)); $('tPopsV').textContent = pops ? 'On' : 'Off';
     $('tMan').setAttribute('aria-pressed', String(manual)); $('tManV').textContent = manual ? 'Manual' : 'Auto';
+    $('tModeV').textContent = DRIVE_MODES[mode].name; $('tMode').classList.toggle('hot', mode === 'track');
+    $('tMode').setAttribute('aria-label', 'Drive mode: ' + DRIVE_MODES[mode].name);
+    $('tCabV').textContent = cabin ? 'Cabin' : 'Outside';
+    $('tCab').setAttribute('aria-label', 'Listening position: ' + (cabin ? 'inside the car' : 'outside the car'));
     $('pdn').hidden = !manual; $('pup').hidden = !manual;
     if (speedoMph !== mph) buildSpeedo();
     $('tSrc').setAttribute('aria-pressed', String(src === 'gps')); $('tSrcV').textContent = SRC_NAMES[src];
@@ -1692,6 +1772,10 @@ class Car {
   showToggles();
   $('tPops').addEventListener('click', () => { pops = !pops; store.set('pops', pops); showToggles(); });
   $('tMan').addEventListener('click', () => { manual = !manual; store.set('manual', manual); showToggles(); });
+  $('tMode').addEventListener('click', () => {
+    mode = MODE_ORDER[(MODE_ORDER.indexOf(mode) + 1) % MODE_ORDER.length]; store.set('mode', mode); sim.setMode(mode); showToggles();
+  });
+  $('tCab').addEventListener('click', () => { cabin = !cabin; store.set('cabin', cabin); showToggles(); });
   // The km/h / mph tag under the speed is rebuilt with the dial, so listen on the dial itself.
   const toggleUnits = () => { mph = !mph; store.set('mph', mph); showToggles(); };
   $('speedo').addEventListener('click', (e) => { if (e.target.closest && e.target.closest('#unit')) toggleUnits(); });
@@ -1756,7 +1840,7 @@ class Car {
       const AC = window.AudioContext || window.webkitAudioContext;
       if (!AC) throw new Error('This browser has no Web Audio support.');
       try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) {}  // iPhone: play even with the silent switch on
-      try { ctx = new AC({ latencyHint: 'balanced' }); } catch (e) { ctx = new AC(); }
+      try { ctx = new AC({ latencyHint: 'interactive' }); } catch (e) { ctx = new AC(); }
       ctx.resume();                                   // still inside the user gesture
       updateDiag();
       try { engine = await workletEngine(ctx); }
@@ -1799,11 +1883,12 @@ class Car {
       if (!est.stale) parked = false;
       else if (!parked && tracker.init && feedOk && est.vNow < 2.5 && !sim.neutral) parked = true;
       if (parked) sim.setExternal(0, 0, false, dt);
-      else sim.setExternal(est.v, est.ar, est.stale, dt);   // lost signal: the car drops to neutral and the revs ease to idle
+      else { sim.gpsHz = src === 'sim' ? gsim.rateHz : tracker.rateHz(wall); sim.setExternal(est.v, est.ar, est.stale, dt); }   // lost signal: the car drops to neutral and the revs ease to idle
     }
     sim.step(dt);
     if (engine) engine.post({ type: 'ctl', v: { rpm: sim.rpmOut, thr: sim.thrOut, load: sim.load, ign: sim.ign, starter: sim.starter,
-      cut: sim.cut, cutPop: sim.cutPop, overrun: sim.overrun, limit: sim.limit, pops: pops ? 1 : 0, vol: vol * vol, open,
+      cut: sim.cut, cutPop: sim.cutPop, overrun: sim.overrun, limit: sim.limit, pops: pops ? 1 : 0, vol: vol * vol,
+      open: sim.openTarget(open), cabin: cabin ? 1 : 0, popMul: sim.M.pop,
       boost: sim.boost, bovN: sim.bovN, bovAmp: sim.bovAmp, als: sim.als, on: sim.state === 'off' ? 0 : 1,
       stEng: sim.stEng, stN: sim.stN, fireP: sim.fireP, rough: sim.rough, openAdd: sim.openAdd, cold: sim.cold } });
     if (sim.state === 'off' && sim.v < 0.1) {
